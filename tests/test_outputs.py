@@ -9,7 +9,7 @@ def _seed(svc):
     svc.add("10.3390/rs15020314")
     svc.add("10.1130/G50341.1")
     svc.lib.add_item({"type": "article-journal", "title": "Second Phillips et al. paper from 2023 about Jezero",
-                      "author": [{"family": "Phillips"}, {"family": "Smith"}, {"family": "Jones"}], "issued": "2023",
+                      "author": [{"family": "Phillips", "given": "Michael S."}, {"family": "Smith"}, {"family": "Jones"}], "issued": "2023",
                       "container-title": "Icarus", "volume": "400", "page": "115555"}, source="manual", citekey="phillips2023jezero")
     svc.lib.add_item({"type": "book", "title": "Planetary sciences", "author": [{"family": "de Pater", "given": "Imke"},
                      {"family": "Lissauer", "given": "Jack J."}], "issued": "2010", "publisher": "Cambridge University Press",
