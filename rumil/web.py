@@ -45,6 +45,9 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 
 
+UPLOAD_PATH = re.compile(r"/api/items/\d+/attachments")  # the one route that takes a raw body (a PDF), not JSON
+
+
 class LocalOnly:
     """Reject DNS-rebinding (unexpected Host), requests from other web sites (foreign Origin), and
     form-encoded cross-site posts. Only the library window itself and the bundled extension may call the API."""
@@ -74,7 +77,9 @@ class LocalOnly:
                 resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
             return await resp(scope, receive, send)
         ctype = headers.get("content-type", "").split(";")[0].strip().lower()
-        if scope["method"] not in ("GET", "HEAD") and scope["path"].startswith("/api/") and ctype != "application/json":
+        pdf_upload = scope["method"] == "POST" and ctype == "application/pdf" and UPLOAD_PATH.fullmatch(scope["path"])
+        if scope["method"] not in ("GET", "HEAD") and scope["path"].startswith("/api/") and ctype != "application/json" \
+                and not pdf_upload:
             return await PlainTextResponse("JSON body required", status_code=415)(scope, receive, send)
         if ext and not (scope["path"].startswith("/api/capture") or scope["path"] in ("/api/ping", "/api/collections")):
             return await PlainTextResponse("The extension may only save references", status_code=403)(scope, receive, send)
@@ -319,6 +324,52 @@ def attachment_file(request: Request):
                                  "Content-Security-Policy": "sandbox"})
 
 
+async def upload_attachment(request: Request):
+    """Attach a PDF sent as the raw request body (Content-Type: application/pdf, file name in X-Filename). Raw bytes
+    rather than a multipart form, so no extra dependency is needed. Same checks as `rumil attach` (copy mode)."""
+    import tempfile
+    from urllib.parse import unquote
+
+    from starlette.concurrency import run_in_threadpool
+    from .service import MAX_ATTACH_BYTES
+
+    s = svc()
+    iid = int(request.path_params["id"])
+    too_big = JSONResponse({"error": f"PDFs over {MAX_ATTACH_BYTES // 2**20} MB can't be attached"}, status_code=413)
+    if int(request.headers.get("content-length") or 0) > MAX_ATTACH_BYTES:
+        return too_big
+    body = await request.body()
+    if len(body) > MAX_ATTACH_BYTES:
+        return too_big
+    if body[:5] != b"%PDF-":
+        return JSONResponse({"error": "That file is not a PDF; only PDFs can be attached"}, status_code=415)
+    name = Path(unquote(request.headers.get("x-filename") or "upload.pdf")).name or "upload.pdf"
+    name = re.sub(r"[^\w.\- ()]+", "_", name)[:120]
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    force = request.query_params.get("force") in ("1", "true")
+    with tempfile.TemporaryDirectory(prefix="rumil-upload-") as tmp:
+        f = Path(tmp) / name
+        f.write_bytes(body)
+        try:
+            res = await run_in_threadpool(s.attach_file, iid, f, mode="copy", force=force)
+        except Exception as e:  # noqa: BLE001
+            return _err(e)
+    return JSONResponse(res)
+
+
+@api
+def remove_attachment(request, body):
+    s = svc()
+    a = s.lib.attachment(int(request.path_params["id"]))
+    if not a:
+        raise NotFound(f"No attachment {request.path_params['id']}")
+    res = s.remove_attachment(a["item_id"], a["id"])
+    if res["status"] != "removed":
+        return JSONResponse({"error": res["reason"]}, status_code=409)
+    return res
+
+
 @api
 def collections(request, body):
     s = svc()
@@ -390,7 +441,8 @@ def import_file(request, body):
         recs = parse_csljson(text)
     else:
         recs = parse_bibtex(text)
-    rep = import_records(s.lib, recs, collection=body.get("collection") or None, source=Path(name).suffix.lstrip(".") or "file")
+    rep = import_records(s.lib, recs, collection=body.get("collection") or None, source=Path(name).suffix.lstrip(".") or "file",
+                         attach=s.attach_file)
     s.changed()
     return rep
 
@@ -582,7 +634,9 @@ def build_app(port: int) -> Starlette:
         Route("/api/items/{id:int}/keep", keep_item, methods=["POST"]),
         Route("/api/items/{id:int}/notes", add_note, methods=["POST"]),
         Route("/api/notes/{id:int}", note, methods=["PATCH", "DELETE"]),
+        Route("/api/items/{id:int}/attachments", upload_attachment, methods=["POST"]),
         Route("/api/attachments/{id:int}/file", attachment_file),
+        Route("/api/attachments/{id:int}", remove_attachment, methods=["DELETE"]),
         Route("/api/trash/empty", empty_trash, methods=["POST"]),
         Route("/api/verify", verify_many, methods=["POST"]),
         Route("/api/jobs/{id}", job, methods=["GET", "DELETE"]),

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.1] - 2026-12-15
+
+Attach PDFs you already have on disk, so Claude can check cited claims against the paper itself.
+
+- `rumil attach <citekey> <file>` and the `attach_file` tool attach a PDF to a reference. The file is copied into `~/Rumil/storage/<citekey>/` (or recorded in place with `--link`), must really be a PDF, and is not added twice. Before attaching, Rumil checks that the PDF's first pages show the reference's title and refuses one that doesn't; `--force` overrides this, and a scanned PDF with no text is attached with a warning. `--dry-run` runs every check and writes nothing. Each attachment is logged in the item's history.
+- `rumil attach --folder DIR` and the `attach_folder` tool attach every `<citekey>.pdf` in a folder (citekeys and former citekeys, then ignoring case) and list the PDFs that match no reference.
+- Importing a `.bib` file, and `check-tex --import-missing`, attach the PDFs named in the entries' `file` fields (Zotero/Better BibTeX, JabRef, and Mendeley forms, several files per entry), to the new item or to the library item the entry matched. The report lists PDFs attached, refused, and not found.
+- Library window: an "Attach PDF…" button, drag-and-drop onto the details pane, and a Remove link next to attachments Rumil added.
+- `rumil detach <citekey> <id>` and the `remove_attachment` tool remove an attachment Rumil added, deleting Rumil's own copy but never a linked file. Attachments that came from Zotero are left to Zotero, and a Zotero sync never touches the ones Rumil added.
+- `get_reference` shows each attachment's id and whether it came from Zotero.
+
 ## [0.3.0] - 2026-11-24
 
 Rumil now lives on GitHub (https://github.com/michael-s-phillips/rumil), so anyone can install and update it.

@@ -394,8 +394,9 @@ function renderDetail(it) {
     </div>
 
     <div class="card">
-      <h4>Attachments</h4>
-      ${(it.attachments || []).map((a) => `<div>${a.path ? `<a href="/api/attachments/${a.id}/file" target="_blank">${esc(a.title || "file")}</a>` : a.url ? `<a href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener">${esc(a.title || a.url)}</a>` : esc(a.title)} <span class="muted">${esc(a.content_type || "")}</span></div>`).join("") || `<span class="muted">None</span>`}
+      <h4>Attachments <button class="mini" id="d-attach" title="Attach a PDF (or drop one on this pane)">Attach PDF…</button></h4>
+      <input type="file" id="d-attach-file" accept="application/pdf,.pdf" hidden>
+      ${(it.attachments || []).map((a) => `<div>${a.path ? `<a href="/api/attachments/${a.id}/file" target="_blank">${esc(a.title || "file")}</a>` : a.url ? `<a href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener">${esc(a.title || a.url)}</a>` : esc(a.title)} <span class="muted">${esc(a.content_type || "")}</span>${a.from_zotero ? "" : ` <button class="link danger" data-rmatt="${a.id}">Remove</button>`}</div>`).join("") || `<span class="muted">None</span>`}
     </div>
 
     <div class="card">
@@ -445,6 +446,12 @@ function renderDetail(it) {
   $("#d-addtag").onclick = () => { const t = $("#d-newtag").value.trim(); t && setTags([...(it.tags || []), t]); };
   $("#d-newtag").onkeydown = (e) => { if (e.key === "Enter") $("#d-addtag").click(); };
   $$("[data-rmtag]").forEach((b) => (b.onclick = () => setTags((it.tags || []).filter((t) => t !== b.dataset.rmtag))));
+  $("#d-attach").onclick = () => $("#d-attach-file").click();
+  $("#d-attach-file").onchange = (ev) => { const f = ev.target.files[0]; f && uploadPdf(it, f); };
+  $$("[data-rmatt]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Remove this attachment? Rumil's own copy of the file is deleted; a linked file is left where it is.")) return;
+    await del(`/api/attachments/${b.dataset.rmatt}`).catch(fail); showDetail(it.id);
+  }));
   $("#d-addnote").onclick = () => noteEditor(it, null, "");
   $$("[data-editnote]").forEach((b) => (b.onclick = () => {
     const n = it.notes.find((x) => x.id == b.dataset.editnote); noteEditor(it, n.id, htmlText(n.html));
@@ -454,6 +461,24 @@ function renderDetail(it) {
   }));
   if ($("#d-trash")) $("#d-trash").onclick = async () => { await del(`/api/items/${it.id}`).catch(fail); toast("Moved to trash"); loadItems(true); loadState(); $("#detail").innerHTML = ""; };
   if ($("#d-restore")) $("#d-restore").onclick = async () => { await post(`/api/items/${it.id}/restore`).catch(fail); toast("Restored"); loadItems(true); loadState(); };
+}
+
+async function uploadPdf(it, file, force = false) {
+  toast(`Attaching ${file.name}…`, 0);
+  try {
+    const r = await fetch(`/api/items/${it.id}/attachments${force ? "?force=1" : ""}`, {
+      method: "POST", headers: { "Content-Type": "application/pdf", "X-Filename": encodeURIComponent(file.name) }, body: file,
+    });
+    const data = await r.json().catch(() => ({ error: r.statusText }));
+    if (!r.ok) throw new Error(data.error || r.statusText);
+    if (data.status === "refused") {
+      if (data.check && data.check.status === "failed" && confirm(`${data.reason}\n\nAttach it anyway?`)) return uploadPdf(it, file, true);
+      toast(data.reason, 9000);
+      return;
+    }
+    toast(data.status === "already_attached" ? "That PDF is already attached" : "PDF attached" + ((data.warnings || []).length ? " — " + data.warnings[0] : ""), 6000);
+    showDetail(it.id); loadState();
+  } catch (e) { fail(e); }
 }
 
 function suggRow(s) {
@@ -819,6 +844,18 @@ document.addEventListener("click", (e) => {
 });
 // In a narrow window the details slide over the list; the close button and Esc put them away again.
 document.addEventListener("click", (e) => { if (e.target.closest(".d-close")) $("#detail").classList.remove("open"); });
+// Drop a PDF on the details pane to attach it to the reference shown there.
+$("#detail").addEventListener("dragover", (e) => {
+  if (S.detail && e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { e.preventDefault(); $("#detail").classList.add("drop"); }
+});
+$("#detail").addEventListener("dragleave", (e) => { if (!$("#detail").contains(e.relatedTarget)) $("#detail").classList.remove("drop"); });
+$("#detail").addEventListener("drop", (e) => {
+  $("#detail").classList.remove("drop");
+  const f = e.dataTransfer && e.dataTransfer.files[0];
+  if (!S.detail || !f) return;
+  e.preventDefault();
+  uploadPdf(S.detail, f);
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if ($("#modal-root").innerHTML) return closeModal();

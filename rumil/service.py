@@ -5,7 +5,10 @@ The MCP server (for Claude), the web app (library window), and the CLI all use t
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any, Iterable
@@ -20,7 +23,7 @@ from .formatting import Formatter, StyleRegistry
 from .http import Http, HttpError
 from .jobs import JobManager
 from .resolvers import Resolver, pdf_text
-from .textutil import fold, strip_markup, title_in_text
+from .textutil import fold, name_key, strip_markup, title_in_text
 from .verify import Verifier, describe_status
 
 
@@ -184,6 +187,179 @@ class Rumil:
                                 link_mode="imported_url")
         return {"saved": True, "path": str(path)}
 
+    # ------------------------------------------------------- attaching local files
+    def attach_file(self, ref: Any, path: str | Path, *, mode: str = "copy", title: str | None = None, force: bool = False,
+                    dry_run: bool = False, actor: str = "user") -> dict:
+        """Attach a PDF that is already on disk to a reference.
+
+        mode="copy" copies it into storage/<citekey>/<citekey>.pdf (for files on drives that aren't always mounted);
+        mode="link" records the path where it is. The file must really be a PDF, and must look like the right paper
+        (its first pages show the reference's title, see check_pdf_matches) unless force=True. A refusal is returned
+        as {"status": "refused", "reason": ...}, not raised, so batch callers can carry on."""
+        item = self.lib.require(ref)
+        out: dict[str, Any] = {"status": "refused", "citekey": item["citekey"], "attachment_id": None, "path": None,
+                               "mode": mode, "warnings": []}
+
+        def refuse(reason: str, **extra) -> dict:
+            out.update(reason=reason, **extra)
+            return out
+
+        if mode not in ("copy", "link"):
+            return refuse("mode must be 'copy' or 'link'")
+        given = Path(str(path)).expanduser()
+        try:
+            src = given.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return refuse(f"No file at {given}")
+        if not src.is_file():
+            return refuse(f"{given} is not a regular file")
+        size = src.stat().st_size
+        if size > MAX_ATTACH_BYTES:
+            return refuse(f"{src.name} is {size / 2**20:.0f} MB; the limit is {MAX_ATTACH_BYTES // 2**20} MB")
+        with src.open("rb") as fh:
+            if fh.read(5) != b"%PDF-":
+                return refuse(f"{src.name} is not a PDF (it does not start with %PDF-); only PDFs can be attached")
+        sha = _sha256(src)
+        for a in item["attachments"]:
+            ap = Path(a["path"]) if a.get("path") else None
+            if not ap:
+                continue
+            try:
+                same = ap.resolve() == src or (ap.is_file() and ap.stat().st_size == size and _sha256(ap) == sha)
+            except OSError:
+                same = False
+            if same:
+                out.update(status="already_attached", attachment_id=a["id"], path=a["path"],
+                           message=f"@{item['citekey']} already has this PDF (attachment {a['id']})")
+                return out
+        check = check_pdf_matches(item["csl"], _first_pages_text(src))
+        out["check"] = {k: v for k, v in check.items() if k not in ("title", "first_author")}
+        if check["status"] in ("no_text", "no_title"):
+            out["warnings"].append(check["message"])
+        elif not check["ok"]:
+            if not force:
+                return refuse(check["message"] + ". If it is the right file (a supplement or thesis, say), attach it with force.")
+            out["warnings"].append("Attached although the right-paper check failed (forced): " + check["message"])
+        if mode == "copy":
+            dest = self._storage_path(item["citekey"], sha)
+            link_mode = "imported_file"
+        else:
+            dest = given.absolute()
+            link_mode = "linked_file"
+        out["path"] = str(dest)
+        if dry_run:
+            out["status"] = "would_attach"
+            return out
+        copied = False
+        if mode == "copy" and not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".part")
+            shutil.copyfile(src, tmp)
+            tmp.replace(dest)
+            copied = True
+        try:
+            with self.lib.tx():
+                aid = self.lib.add_attachment(item["id"], title=title or "Full Text PDF", path=str(dest),
+                                              content_type="application/pdf", link_mode=link_mode)
+                self.lib.log(item["id"], "attach-file", {"attachment_id": aid, "original_path": str(given.absolute()),
+                                                         "stored_path": str(dest), "mode": mode, "sha256": sha,
+                                                         "forced": bool(force and not check["ok"])}, actor)
+        except BaseException:
+            if copied:
+                dest.unlink(missing_ok=True)
+            raise
+        self.changed()
+        out.update(status="attached", attachment_id=aid)
+        return out
+
+    def _storage_path(self, citekey: str, sha: str) -> Path:
+        """storage/<citekey>/<citekey>.pdf, or -2, -3, ... when a different file already has the name. A file with
+        the same content (left behind by an earlier attachment) is reused."""
+        folder = self.cfg.storage_dir / citekey
+        n = 1
+        while True:
+            p = folder / (f"{citekey}.pdf" if n == 1 else f"{citekey}-{n}.pdf")
+            if not p.exists() or (p.is_file() and _sha256(p) == sha):
+                return p
+            n += 1
+
+    def match_file_stem(self, stem: str) -> tuple[int | None, str]:
+        """The item a file named <citekey>.pdf belongs to: exact citekey or alias first, then ignoring case.
+        (Both columns compare without case in SQLite, so the exact test is made here.)"""
+        rows = self.lib.q(
+            "SELECT id, citekey, 'citekey' FROM items WHERE citekey = ? AND deleted = 0 UNION ALL "
+            "SELECT i.id, a.alias, 'alias' FROM aliases a JOIN items i ON i.id = a.item_id WHERE a.alias = ? AND i.deleted = 0",
+            (stem, stem))
+        exact = [r for r in rows if r[1] == stem]
+        if exact:
+            return exact[0][0], exact[0][2]
+        ids = {r[0] for r in rows}
+        if len(ids) == 1:
+            return ids.pop(), "citekey or alias (ignoring case)"
+        return None, ("several references match ignoring case" if ids else "")
+
+    def attach_folder(self, folder: str | Path, *, mode: str = "copy", recursive: bool = False, force: bool = False,
+                      dry_run: bool = False, actor: str = "user") -> dict:
+        """Attach every <citekey>.pdf in a folder to its reference (exact citekey or alias, then ignoring case).
+        Other files are skipped; PDFs whose name matches no reference are listed as unmatched."""
+        root = Path(str(folder)).expanduser()
+        if not root.is_dir():
+            raise FileNotFoundError(f"No folder at {root}")
+        files = sorted(p for p in (root.rglob("*") if recursive else root.iterdir())
+                       if p.is_file() and not p.name.startswith("."))
+        results, unmatched, skipped = [], [], 0
+        for p in files:
+            if p.suffix.lower() != ".pdf":
+                skipped += 1
+                continue
+            iid, how = self.match_file_stem(p.stem)
+            if iid is None:
+                unmatched.append({"file": str(p), **({"reason": how} if how else {})})
+                continue
+            try:
+                r = self.attach_file(iid, p, mode=mode, force=force, dry_run=dry_run, actor=actor)
+            except Exception as e:  # keep going; report the file
+                r = {"status": "error", "reason": f"{type(e).__name__}: {e}", "citekey": self.lib.get(iid, full=False)["citekey"]}
+            results.append({"file": str(p), "matched_by": how, **r})
+        counts: dict[str, int] = {}
+        for r in results:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        summary_txt = (f"{len(results)} PDFs matched a reference ("
+                       + ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in sorted(counts.items())) + f"); "
+                       f"{len(unmatched)} unmatched; {skipped} other files skipped" + (" (dry run: nothing written)" if dry_run else ""))
+        return {"folder": str(root), "dry_run": dry_run, "mode": mode, "results": results, "unmatched": unmatched,
+                "skipped": skipped, "counts": counts, "summary": summary_txt}
+
+    def remove_attachment(self, ref: Any, attachment_id: int, actor: str = "user") -> dict:
+        """Remove an attachment Rumil added. Deletes the file only if it is Rumil's own copy (inside the storage
+        folder); a linked file is never deleted. Attachments synced from Zotero are refused: remove them in Zotero."""
+        item = self.lib.require(ref, full=False)
+        a = self.lib.attachment(int(attachment_id))
+        if not a or a["item_id"] != item["id"]:
+            raise NotFound(f"@{item['citekey']} has no attachment {attachment_id}")
+        if a.get("zotero_key"):
+            return {"status": "refused", "citekey": item["citekey"], "attachment_id": a["id"],
+                    "reason": "This attachment comes from Zotero; remove it in Zotero (a re-sync would bring it back)"}
+        path = Path(a["path"]) if a.get("path") else None
+        delete_file = False
+        if path and a.get("link_mode") != "linked_file" and path.is_file():
+            try:
+                inside = path.resolve().is_relative_to(self.cfg.storage_dir.resolve())
+            except OSError:
+                inside = False
+            shared = self.lib.q1("SELECT COUNT(*) FROM attachments WHERE path = ? AND id != ?", (a["path"], a["id"]))[0]
+            delete_file = inside and not shared
+        self.lib.delete_attachment(a["id"], actor=actor, detail={"file_deleted": delete_file})
+        if delete_file:
+            path.unlink(missing_ok=True)
+            try:
+                path.parent.rmdir()  # only if now empty
+            except OSError:
+                pass
+        self.changed()
+        return {"status": "removed", "citekey": item["citekey"], "attachment_id": a["id"], "path": a.get("path"),
+                "file_deleted": delete_file}
+
     # ------------------------------------------------------------- finding
     def find(self, query: str = "", *, title: str = "", author: str = "", year: int | None = None, limit: int = 5,
              registries: bool = True) -> dict:
@@ -275,7 +451,7 @@ class Rumil:
     def import_bibfile(self, path: str, collection: str | None = None, verify: bool = True) -> dict:
         """Import a .bib/.ris/CSL-JSON file and (by default) check every new entry against the registries."""
         from .importers import import_file
-        rep = import_file(self.lib, path, collection=collection)
+        rep = import_file(self.lib, path, collection=collection, attach=self.attach_file)
         keys = [a["citekey"] for a in rep["added"]]
         if verify and keys:
             rep["verification"] = self.verify(keys)
@@ -289,7 +465,7 @@ class Rumil:
         from .latex import check_tex, import_missing_cited
         imported = None
         if import_missing:
-            imported = import_missing_cited(self.lib, tex_path, collection=collection)
+            imported = import_missing_cited(self.lib, tex_path, collection=collection, attach=self.attach_file)
             keys = [a["citekey"] for a in imported["added"]]
             if keys and len(keys) <= 40:
                 out = self.verify(keys, background_over=10**9)
@@ -302,7 +478,8 @@ class Rumil:
                         overwrite=overwrite)
         if imported is not None:
             rep["imported"] = {k: imported[k] for k in ("added", "already_in_library", "aliases_added", "key_conflicts",
-                                                         "still_missing", "verification") if k in imported}
+                                                         "still_missing", "verification", "attached", "missing_files",
+                                                         "refused") if k in imported}
         return rep
 
     # --------------------------------------------------------------- export
@@ -364,13 +541,111 @@ class Rumil:
         out = {"citekey": it["citekey"], "aliases": it["aliases"], "csl": csl, "status": it["verify_status"],
                "meaning": describe_status(it["verify_status"]), "verification": it.get("verify_details"),
                "suggestions": it.get("suggestions"), "collections": [c["path"] for c in it["collections"]],
-               "tags": it["tags"], "attachments": [{"title": a["title"], "path": a["path"], "url": a["url"],
+               "tags": it["tags"], "attachments": [{"id": a["id"], "title": a["title"], "path": a["path"], "url": a["url"],
+                                                    "link_mode": a.get("link_mode"), "from_zotero": a.get("from_zotero", False),
                                                     "has_fulltext": bool(a.get("fulltext_path") or (a.get("path") or "").lower().endswith(".pdf"))}
                                                    for a in it["attachments"]],
                "date_added": it["date_added"], "source": it["source"]}
         if include_notes:
             out["notes"] = [strip_markup(n["html"])[:3000] for n in it["notes"]]
         return out
+
+
+# ------------------------------------------------------------ attaching local PDFs
+MAX_ATTACH_BYTES = 200 * 1024 * 1024
+_STOP = {"a", "an", "the", "of", "on", "in", "and", "for", "from", "to", "at", "by", "with", "as", "its", "via", "into",
+         "or", "is", "are"}
+_LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st",
+              "\ufb06": "st"}
+# Right-paper thresholds (see check_pdf_matches). Calibrated on 15 real papers whose titles share many words
+# (Mars crater degradation): every right PDF scored 1.00 pair coverage, every wrong pairing 0.53 or less, and a
+# plain bag-of-words test scored 1.00 for two wrong pairings, which is why pairs of adjacent title words are used.
+PAIR_COVERAGE_ALONE = 0.75       # most of the title's word pairs appear: tolerates a couple of OCR-damaged words
+PAIR_COVERAGE_WITH_AUTHOR = 0.6  # first author's family name found too: a little more damage allowed
+MIN_TEXT_CHARS = 20              # fewer letters/digits than this in the first pages = no text layer (a scan)
+
+
+def _norm_tokens(text: str) -> list[str]:
+    """Words of extracted PDF text for matching: ligatures expanded, words hyphenated across a line break joined,
+    NFKD-folded to lowercase ASCII, punctuation dropped."""
+    for a, b in _LIGATURES.items():
+        text = text.replace(a, b)
+    text = re.sub(r"(\w)[-\u00ad\u2010\u2011]\s*\n\s*(\w)", r"\1\2", text)
+    return re.sub(r"[^a-z0-9]+", " ", fold(text)).split()
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _first_pages_text(path: Path, pages: int = 3) -> str:
+    from .fulltext import _pdf_text
+    log = logging.getLogger("pypdf")  # font warnings from odd PDFs would drown the CLI output
+    level = log.level
+    log.setLevel(logging.ERROR)
+    try:
+        return _pdf_text(path, max_pages=pages)
+    finally:
+        log.setLevel(level)
+
+
+def check_pdf_matches(csl: dict, text: str) -> dict:
+    """Is this PDF text (its first pages) the paper this CSL record describes?
+
+    Matching is on pairs of adjacent significant title words (stopwords dropped), each looked for in the text with
+    spaces removed, so line breaks, hyphenation, and extractors that run words together ('JournalofGeophysical')
+    don't matter. Pairs are used rather than single words because papers on the same subject share most title words
+    but rarely their order. The check passes when the whole title appears, when at least PAIR_COVERAGE_ALONE of the
+    pairs appear, or when the first author's family name appears and at least PAIR_COVERAGE_WITH_AUTHOR of the pairs
+    do. Titles with fewer than three significant words need every word plus the first author.
+
+    Returns {"status": "passed" | "failed" | "no_text" | "no_title", "ok": bool, "message", ...details}."""
+    title = strip_markup(csl.get("title") or "")
+    au = (csl.get("author") or csl.get("editor") or [{}])[0]
+    family = au.get("family") or au.get("literal") or ""
+    tokens = _norm_tokens(text or "")
+    flat = "".join(tokens)
+    flat_nostop = "".join(t for t in tokens if t not in _STOP)
+    base = {"title": title, "first_author": family}
+    if len(flat) < MIN_TEXT_CHARS:
+        return {**base, "status": "no_text", "ok": True,
+                "message": "The PDF has no text layer (probably a scan), so Rumil could not check it is the right paper"}
+    if not title:
+        return {**base, "status": "no_title", "ok": True,
+                "message": "The reference has no title, so Rumil could not check the PDF is the right paper"}
+    words = _norm_tokens(title)
+    sig = [w for w in words if w not in _STOP] or words
+    fam = name_key(family)
+    author_found = bool(fam) and fam in flat
+    whole = "".join(words)
+    if len(whole) >= 12 and whole in flat:
+        return {**base, "status": "passed", "ok": True, "title_found": True, "author_found": author_found,
+                "message": "The title appears in the PDF"}
+    pairs = [(a, b) for a, b in zip(sig, sig[1:])]
+    if len(sig) >= 3:
+        found = [p for p in pairs if p[0] + p[1] in flat or p[0] + p[1] in flat_nostop]
+        cov = len(found) / len(pairs)
+        ok = cov >= PAIR_COVERAGE_ALONE or (author_found and cov >= PAIR_COVERAGE_WITH_AUTHOR)
+        missing = [" ".join(p) for p in pairs if p not in found]
+        detail = {"title_pairs_found": f"{len(found)}/{len(pairs)}", "author_found": author_found}
+    else:
+        tokset = set(tokens)
+        missing = [w for w in sig if w not in tokset]
+        cov = 1 - len(missing) / len(sig)
+        ok = not missing and author_found
+        detail = {"title_words_found": f"{len(sig) - len(missing)}/{len(sig)}", "author_found": author_found}
+    if ok:
+        return {**base, "status": "passed", "ok": True, **detail,
+                "message": f"Most of the title ({cov:.0%}) appears in the PDF" + (" with the first author" if author_found else "")}
+    msg = (f"This PDF does not look like '{title[:120]}'" + (f" ({family})" if family else "") +
+           f": looked for the title in its first pages and found {cov:.0%} of it"
+           + (f" (missing: {', '.join(missing[:6])})" if missing else "")
+           + ("; first author found" if author_found else ("; first author not found" if family else "")))
+    return {**base, "status": "failed", "ok": False, **detail, "missing": missing[:12], "message": msg}
 
 
 def _count_status(verify_out: dict) -> dict:

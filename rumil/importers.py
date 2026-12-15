@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .csl import clean_item, parse_date, parse_name
 from .db import Library
@@ -84,8 +84,63 @@ def _split_names(s: str) -> list[dict]:
     return out
 
 
-def parse_bibtex(text: str) -> list[tuple[str, dict, dict]]:
-    """Return (citekey, csl, extra) triples. extra has 'tags' and 'notes'."""
+# --------------------------------------------------------- BibTeX `file` fields
+_FILE_TYPES = {"pdf", "application/pdf", "application/x-pdf"}
+
+
+def _split_unescaped(s: str, sep: str) -> list[str]:
+    return re.split(r"(?<!\\)" + re.escape(sep), s)
+
+
+def _unescape_file(s: str) -> str:
+    return re.sub(r"\\([:;\\])", r"\1", s).strip()
+
+
+def parse_file_field(value: str, base_dir: str | Path | None = None) -> list[str]:
+    """The PDF paths named by a BibTeX `file` field.
+
+    Handles a bare path; Zotero/Better BibTeX 'Full Text PDF:/path/x.pdf:application/pdf'; JabRef
+    'Description:path:PDF'; Mendeley ':Users/me/x.pdf:pdf' (no leading slash); several files separated by ';';
+    and backslash-escaped ':' and ';'. Entries that declare a non-PDF type (e.g. a text/html snapshot) are skipped.
+    Relative paths are taken relative to base_dir (the .bib file's folder)."""
+    out: list[str] = []
+    for seg in _split_unescaped(value or "", ";"):
+        if not seg.strip():
+            continue
+        parts = _split_unescaped(seg.strip(), ":")
+        ftype = ""
+        if len(parts) == 1:
+            path = parts[0]
+        elif len(parts) == 2:
+            if len(parts[0]) == 1 and parts[0].isalpha():  # an unescaped Windows drive letter: C:\papers\x.pdf
+                path = ":".join(parts)
+            elif parts[1].strip().lower() in _FILE_TYPES or "/" not in parts[1] and "\\" not in parts[1] and "." not in parts[1]:
+                path, ftype = parts[0], parts[1]
+            else:
+                path = parts[1]
+        else:
+            path, ftype = ":".join(parts[1:-1]), parts[-1]
+        path, ftype = _unescape_file(path), ftype.strip().lower()
+        if not path:
+            continue
+        if ftype and ftype not in _FILE_TYPES and not path.lower().endswith(".pdf"):
+            continue
+        if not ftype and not path.lower().endswith(".pdf"):
+            continue
+        p = Path(path).expanduser()
+        if not p.is_absolute():
+            rel = Path(base_dir).expanduser() / p if base_dir else p
+            if not rel.exists() and Path("/" + path).exists():  # Mendeley drops the leading slash
+                rel = Path("/" + path)
+            p = rel
+        if str(p) not in out:
+            out.append(str(p))
+    return out
+
+
+def parse_bibtex(text: str, base_dir: str | Path | None = None) -> list[tuple[str, dict, dict]]:
+    """Return (citekey, csl, extra) triples. extra has 'tags', 'notes', and 'files' (PDF paths from a `file` field,
+    relative ones resolved against base_dir)."""
     import bibtexparser
     from bibtexparser.bparser import BibTexParser
 
@@ -154,7 +209,8 @@ def parse_bibtex(text: str) -> list[tuple[str, dict, dict]]:
                 csl.setdefault("DOI", f"10.48550/arXiv.{aid}")
         if ctype == "document" and csl.get("URL") and not csl.get("container-title") and not csl.get("DOI"):
             csl["type"] = "webpage"
-        extra = {"tags": [t.strip() for t in re.split(r"[,;]", f.get("keywords", "")) if t.strip()], "notes": []}
+        extra = {"tags": [t.strip() for t in re.split(r"[,;]", f.get("keywords", "")) if t.strip()], "notes": [],
+                 "files": parse_file_field(f.get("file", ""), base_dir)}
         out.append((key, clean_item(csl), extra))
     return out
 
@@ -248,7 +304,7 @@ def parse_file(path: str | Path) -> list[tuple[str, dict, dict]]:
     text = p.read_text(encoding="utf-8-sig", errors="replace")
     ext = p.suffix.lower()
     if ext in (".bib", ".bibtex", ".biblatex"):
-        return parse_bibtex(text)
+        return parse_bibtex(text, base_dir=p.parent)
     if ext in (".ris", ".txt") and re.search(r"^TY  - ", text, re.M):
         return parse_ris(text)
     if ext in (".json", ".csljson"):
@@ -257,7 +313,7 @@ def parse_file(path: str | Path) -> list[tuple[str, dict, dict]]:
         return parse_csljson(text)
     if re.search(r"^TY  - ", text, re.M):
         return parse_ris(text)
-    return parse_bibtex(text)
+    return parse_bibtex(text, base_dir=p.parent)
 
 
 # ------------------------------------------------------------------- import
@@ -292,10 +348,32 @@ def _same_work_loose(lib: Library, csl: dict) -> list:
     return []
 
 
+def _attach_named_files(report: dict, item_id: int, citekey: str, files: list[str], attach: Callable | None,
+                        dry_run: bool, actor: str) -> None:
+    """Attach the PDFs a .bib entry's `file` field names (copy mode, with the right-paper check)."""
+    for f in files:
+        if not Path(f).is_file():
+            report["missing_files"].append({"citekey": citekey, "file": f})
+            continue
+        if dry_run or attach is None:
+            continue
+        r = attach(item_id, f, mode="copy", actor=actor)
+        entry = {"citekey": r.get("citekey", citekey), "file": f}
+        if r["status"] == "attached":
+            report["attached"].append({**entry, "path": r["path"], "warnings": r.get("warnings", [])})
+        elif r["status"] == "already_attached":
+            report["already_attached"].append(entry)
+        else:
+            report["refused"].append({**entry, "reason": r.get("reason")})
+
+
 def import_records(lib: Library, records: list[tuple[str, dict, dict]], *, collection: str | None = None,
-                   source: str = "file", dry_run: bool = False, actor: str = "user") -> dict:
+                   source: str = "file", dry_run: bool = False, actor: str = "user", attach: Callable | None = None) -> dict:
+    """Import parsed records. attach (Rumil.attach_file) is called for PDFs named in an entry's `file` field, on the
+    new item or on the library item the entry matched; nothing is attached on a dry run."""
     report: dict[str, Any] = {"added": [], "already_in_library": [], "aliases_added": [], "key_conflicts": [],
-                              "possible_duplicates": [], "errors": []}
+                              "possible_duplicates": [], "errors": [], "attached": [], "already_attached": [],
+                              "missing_files": [], "refused": []}
     for key, csl, extra in records:
         try:
             if not csl.get("title") and not csl.get("author"):
@@ -320,15 +398,18 @@ def import_records(lib: Library, records: list[tuple[str, dict, dict]], *, colle
                         report["aliases_added"].append({"alias": key, "for": existing["citekey"]})
                     if collection:
                         lib.add_to_collection(collection, [existing["id"]])
+                _attach_named_files(report, existing["id"], existing["citekey"], extra.get("files", []), attach, dry_run, actor)
                 continue
             if dry_run:
                 report["added"].append({"citekey": key or "(new key)", "title": csl.get("title")})
+                _attach_named_files(report, 0, key or "(new key)", extra.get("files", []), None, True, actor)
                 continue
             item = lib.add_item(csl, source=source, citekey=key if owner is None else None,
                                 collections=[collection] if collection else [], tags=extra.get("tags", []), actor=actor)
             for n in extra.get("notes", []):
                 lib.add_note(item["id"], f"<p>{n}</p>")
             report["added"].append({"citekey": item["citekey"], "title": csl.get("title")})
+            _attach_named_files(report, item["id"], item["citekey"], extra.get("files", []), attach, dry_run, actor)
             if key and owner is not None:
                 report["key_conflicts"].append({
                     "file_key": key, "imported_as": item["citekey"],
@@ -340,11 +421,16 @@ def import_records(lib: Library, records: list[tuple[str, dict, dict]], *, colle
     report["summary"] = (f"{len(report['added'])} added, {len(report['already_in_library'])} already in library, "
                          f"{len(report['aliases_added'])} aliases, {len(report['key_conflicts'])} key conflicts, "
                          f"{len(report['possible_duplicates'])} possible duplicates to review, {len(report['errors'])} errors")
+    if any(report[k] for k in ("attached", "already_attached", "missing_files", "refused")):
+        report["summary"] += (f"; PDFs: {len(report['attached'])} attached, {len(report['already_attached'])} already attached, "
+                              f"{len(report['refused'])} refused, {len(report['missing_files'])} files not found")
     return report
 
 
-def import_file(lib: Library, path: str | Path, collection: str | None = None, dry_run: bool = False) -> dict:
+def import_file(lib: Library, path: str | Path, collection: str | None = None, dry_run: bool = False,
+                attach: Callable | None = None) -> dict:
     recs = parse_file(path)
-    rep = import_records(lib, recs, collection=collection, source=Path(path).suffix.lstrip(".") or "file", dry_run=dry_run)
+    rep = import_records(lib, recs, collection=collection, source=Path(path).suffix.lstrip(".") or "file", dry_run=dry_run,
+                         attach=attach)
     rep["file"] = str(path)
     return rep

@@ -121,6 +121,70 @@ def cmd_add(a) -> None:
     s.flush()
 
 
+def _attach_line(r: dict) -> str:
+    name = Path(r["file"]).name if r.get("file") else (r.get("path") or "")
+    st = r["status"].replace("_", " ")
+    key = f"@{r['citekey']}" if r.get("citekey") else ""
+    line = f"{st:>16}  {name}  -> {key}"
+    chk = (r.get("check") or {}).get("status")
+    if chk == "passed":
+        line += "  (right-paper check passed)"
+    if r["status"] in ("refused", "error"):
+        line += f"\n{'':>18}{r.get('reason', '')}"
+    for w in r.get("warnings") or []:
+        line += f"\n{'':>18}! {w}"
+    return line
+
+
+def cmd_attach(a) -> None:
+    s = _svc()
+    mode = "link" if a.link else "copy"
+    try:
+        if a.folder:
+            if a.citekey or a.path:
+                sys.exit("Give either --folder DIR or <citekey> <path>, not both")
+            rep = s.attach_folder(a.folder, mode=mode, recursive=a.recursive, force=a.force, dry_run=a.dry_run)
+            if a.json:
+                _print(rep)
+            else:
+                for r in rep["results"]:
+                    print(_attach_line(r))
+                for u in rep["unmatched"]:
+                    print(f"{'unmatched':>16}  {Path(u['file']).name}" + (f"  ({u['reason']})" if u.get("reason") else ""))
+                print(rep["summary"])
+            return
+        if not (a.citekey and a.path):
+            sys.exit("usage: rumil attach <citekey> <path>  or  rumil attach --folder DIR")
+        r = s.attach_file(a.citekey, a.path, mode=mode, title=a.title, force=a.force, dry_run=a.dry_run)
+    finally:
+        s.flush()
+    if a.json:
+        _print(r)
+    else:
+        print(_attach_line({**r, "file": a.path}))
+        if r.get("path") and r["status"] in ("attached", "would_attach", "already_attached"):
+            print(f"{'':>18}stored at {r['path']}")
+    if r["status"] == "refused":
+        sys.exit(1)
+
+
+def cmd_detach(a) -> None:
+    s = _svc()
+    try:
+        r = s.remove_attachment(a.citekey, a.attachment_id)
+    finally:
+        s.flush()
+    if a.json:
+        _print(r)
+    elif r["status"] == "removed":
+        print(f"removed attachment {r['attachment_id']} from @{r['citekey']}"
+              + ("; deleted Rumil's copy of the file" if r["file_deleted"] else "; the file itself was left in place"))
+    else:
+        print(f"refused: {r['reason']}")
+    if r["status"] != "removed":
+        sys.exit(1)
+
+
 def cmd_search(a) -> None:
     s = _svc()
     items, total = s.lib.search(" ".join(a.query), limit=a.limit, collection=a.collection, status=a.status)
@@ -505,6 +569,24 @@ def main(argv=None) -> None:
     s.add_argument("--collection")
     s.add_argument("--tag", action="append")
     s.set_defaults(fn=cmd_add)
+
+    s = sub.add_parser("attach", help="attach a PDF on disk to a reference, or a folder of <citekey>.pdf files")
+    s.add_argument("citekey", nargs="?")
+    s.add_argument("path", nargs="?")
+    s.add_argument("--folder", help="attach every <citekey>.pdf in this folder")
+    s.add_argument("--recursive", action="store_true", help="with --folder, look in subfolders too")
+    s.add_argument("--link", action="store_true", help="record the file where it is instead of copying it into Rumil")
+    s.add_argument("--title", help="attachment title (default 'Full Text PDF')")
+    s.add_argument("--force", action="store_true", help="attach even if the PDF doesn't look like the right paper")
+    s.add_argument("--dry-run", action="store_true", help="run every check but write nothing")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_attach)
+
+    s = sub.add_parser("detach", help="remove an attachment Rumil added (ids are shown by `rumil show`)")
+    s.add_argument("citekey")
+    s.add_argument("attachment_id", type=int)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_detach)
 
     s = sub.add_parser("search", help="search the library")
     s.add_argument("query", nargs="*")

@@ -39,6 +39,8 @@ Every edit is logged in the item's history.
 
 **Claude integration (MCP server).** Claude gets tools to search the library, find a work in Crossref/ADS, add it by DOI/arXiv/ISBN/URL, verify references, format citations in any CSL style, export BibTeX, audit a LaTeX manuscript, format citations in a Word document, and read the paper itself (Zotero's full-text index or the PDF) to check that a cited claim is actually in it. The server tells Claude never to write a citation from memory.
 
+**PDFs you already have.** A PDF on disk can be attached to its reference so that Claude reads the paper itself when it checks a claim: `rumil attach <citekey> paper.pdf`, the `attach_file` tool, the "Attach PDF…" button in the library window, or a drop onto the details pane. `rumil attach --folder DIR` (or `attach_folder`) attaches every `<citekey>.pdf` in a folder, matching citekeys and former citekeys, and lists the files that match nothing. Importing a `.bib` attaches the PDFs named in its `file` fields (Zotero/Better BibTeX, JabRef, and Mendeley forms). Rumil copies the file into `~/Rumil/storage/<citekey>/` by default, so it stays readable when an external drive is unplugged; `--link` records the file where it is instead. Only real PDFs are accepted, a PDF already attached is not added twice, and a PDF whose first pages don't show the reference's title is refused (`--force` overrides this for supplements and theses). `--dry-run` runs every check and writes nothing. `rumil detach <citekey> <id>` removes an attachment Rumil added; attachments from Zotero stay under Zotero's control.
+
 **LaTeX.**
 - `~/Rumil/library.bib` is rewritten whenever the library changes, so `\bibliography{~/Rumil/library}` always works.
 - `rumil check-tex paper.tex --write-bib rumil-refs.bib` follows `\input`/`\include`, finds every `\cite`-family command (natbib and biblatex), reports keys that are missing (with likely matches), unverified, retracted, mismatched, or differing from the registry, and writes a `.bib` with exactly the cited entries under the keys your document uses. Entries that still need attention carry a `% RUMIL WARNING` comment in the written `.bib`. It refuses to replace a `.bib` it didn't write unless you add `--overwrite`.
@@ -115,6 +117,9 @@ rumil check-tex paper.tex --write-bib rumil-refs.bib [--import-missing]
 rumil render-docx draft.docx --style agu
 rumil export --format biblatex --collection "Mars crust" --out refs.bib
 rumil import coauthor.bib --collection "Proposal 2027"   # verifies new entries (--no-verify to skip)
+rumil attach golombekSmallCraterModification2014 ~/Downloads/golombek2014.pdf [--link] [--dry-run]
+rumil attach --folder /Volumes/Drive/papers --dry-run     # every <citekey>.pdf in the folder
+rumil detach golombekSmallCraterModification2014 12      # attachment ids are shown by `rumil show`
 rumil duplicates
 rumil styles [--install journal-of-geophysical-research-planets]
 rumil serve --open               # library window in the foreground

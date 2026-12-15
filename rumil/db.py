@@ -299,8 +299,9 @@ class Library:
             d["aliases"] = [a[0] for a in self.conn.execute("SELECT alias FROM aliases WHERE item_id = ?", (iid,))]
             d["notes"] = [dict(n) for n in self.conn.execute(
                 "SELECT id, html, date_added, date_modified FROM notes WHERE item_id = ? ORDER BY date_added", (iid,))]
-            d["attachments"] = [dict(a) for a in self.conn.execute(
-                "SELECT id, title, path, url, content_type, link_mode, fulltext_path FROM attachments WHERE item_id = ?", (iid,))]
+            d["attachments"] = [dict(a, from_zotero=bool(a["from_zotero"])) for a in self.conn.execute(
+                "SELECT id, title, path, url, content_type, link_mode, fulltext_path, zotero_key IS NOT NULL AS from_zotero "
+                "FROM attachments WHERE item_id = ?", (iid,))]
             d["zotero"] = [dict(z) for z in self.conn.execute(
                 "SELECT zotero_library, zotero_key, zotero_modified, synced_at FROM zotero_map WHERE item_id = ?", (iid,))]
         return d
@@ -968,6 +969,17 @@ class Library:
     def attachment(self, att_id: int) -> dict | None:
         r = self.q1("SELECT * FROM attachments WHERE id = ?", (att_id,))
         return dict(r) if r else None
+
+    def delete_attachment(self, att_id: int, actor: str = "user", detail: dict | None = None) -> dict:
+        """Delete one attachment row (never the file) and log it. Returns the deleted row."""
+        with self.tx():
+            r = self.conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
+            if not r:
+                raise NotFound(f"No attachment {att_id}")
+            self.conn.execute("DELETE FROM attachments WHERE id = ?", (att_id,))
+            self.log(r["item_id"], "remove-attachment", {"attachment_id": att_id, "title": r["title"], "path": r["path"],
+                                                          "link_mode": r["link_mode"], **(detail or {})}, actor)
+            return dict(r)
 
     # ----------------------------------------------------------- verification
     def _set_verification(self, iid: int, status: str, details: dict | None, suggestions: list | None) -> None:

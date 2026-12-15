@@ -170,3 +170,4 @@ details > summary { cursor: pointer; color: var(--muted); }
 .setup-warn { margin: 0 10px 8px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--border));
   border-radius: var(--radius); background: color-mix(in srgb, var(--warn) 8%, var(--panel)); font-size: 12px; }
 .setup-warn p { margin: 0 0 6px; }
+#detail.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
