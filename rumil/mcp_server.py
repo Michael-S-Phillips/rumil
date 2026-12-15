@@ -24,7 +24,8 @@ Rules for citing:
 4. Cite by citekey: in LaTeX \\citep{key}; in Markdown/Word drafts [@key]. Use format_citations to produce formatted text in a journal style, and format_word_document for .docx files.
 5. Before a manuscript is final, run check_latex (for .tex) or verify_references on the cited keys and report anything retracted, mismatched, unverified, or missing.
 6. When a claim is attributed to a paper, read_reference_fulltext (or the abstract) to confirm the paper says it; say so if you could not check.
-7. Do not change reference metadata without telling the user; prefer apply_fixes with the 'safe' set."""
+7. Do not change reference metadata without telling the user; prefer apply_fixes with the 'safe' set.
+8. When the user has a PDF of a reference, attach it (attach_file, or attach_folder for a folder of <citekey>.pdf files) so read_reference_fulltext can check claims against the paper itself."""
 
 mcp = _Server("rumil", instructions=INSTRUCTIONS)
 
@@ -66,7 +67,7 @@ def search_library(query: str = "", collection: str | None = None, tag: str | No
 def get_reference(citekey: str, include_abstract: bool = True, include_notes: bool = False,
                   include_bibtex: bool = False) -> dict:
     """Full record for one reference: CSL-JSON metadata, verification result and suggested fixes, collections, tags,
-    attachments (PDF paths), and optionally the user's notes and the BibTeX entry. Former citekeys (aliases) also work."""
+    attachments (PDF paths; from_zotero says which came from Zotero), and optionally the user's notes and the BibTeX entry. Former citekeys (aliases) also work."""
     s = svc()
     out = s.item_detail(citekey, include_abstract=include_abstract, include_notes=include_notes)
     if include_bibtex:
@@ -233,6 +234,41 @@ def read_reference_fulltext(citekey: str, query: str | None = None, max_chars: i
     offset). Falls back to the abstract when no attachment is readable."""
     from .fulltext import item_fulltext
     return item_fulltext(svc().lib, citekey, max_chars=max(500, min(max_chars, 60000)), offset=offset, query=query)
+
+
+@mcp.tool()
+def attach_file(citekey: str, path: str, mode: str = "copy", title: str | None = None, force: bool = False) -> dict:
+    """Attach a PDF that is already on disk to a reference, so read_reference_fulltext can read it.
+
+    path is on the machine running the Rumil server (the user's computer), e.g. ~/Downloads/smith2020.pdf.
+    mode="copy" (default) copies it into Rumil's storage folder, so it stays readable when an external drive is
+    unplugged; mode="link" records the file where it is. Only real PDFs are accepted, and a PDF already attached is
+    not added twice. Rumil checks the PDF's first pages show this reference's title and refuses a mismatched PDF;
+    report the refusal to the user rather than retrying with force=True, which is only for files the user confirms
+    (supplements, theses with unusual front matter)."""
+    s = svc()
+    return s.attach_file(citekey, path, mode=mode, title=title, force=force, actor="claude")
+
+
+@mcp.tool()
+def attach_folder(folder: str, mode: str = "copy", recursive: bool = False, dry_run: bool = False) -> dict:
+    """Attach every PDF in a folder whose file name is a citekey or alias (e.g. golombekSmallCraterModification2014.pdf)
+    to that reference. The folder is on the machine running the Rumil server. Each PDF passes the same checks as
+    attach_file (a mismatched PDF is refused, never forced). Returns per-file results and the PDFs that matched no
+    reference. Use dry_run=True first to show the user what would be attached."""
+    s = svc()
+    out = s.attach_folder(folder, mode=mode, recursive=recursive, dry_run=dry_run, actor="claude")
+    out["results"] = out["results"][:200]
+    return out
+
+
+@mcp.tool()
+def remove_attachment(citekey: str, attachment_id: int) -> dict:
+    """Remove an attachment that Rumil added (ids are in get_reference's attachments). Rumil's own copy of the file is
+    deleted; a linked file is left where it is. Attachments synced from Zotero must be removed in Zotero. Ask the user
+    first."""
+    s = svc()
+    return s.remove_attachment(citekey, attachment_id, actor="claude")
 
 
 # ------------------------------------------------------------ organization
