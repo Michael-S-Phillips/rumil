@@ -284,20 +284,19 @@ class Rumil:
             n += 1
 
     def match_file_stem(self, stem: str) -> tuple[int | None, str]:
-        """The item a file named <citekey>.pdf belongs to: exact citekey or alias first, then ignoring case."""
-        r = self.lib.q1("SELECT id FROM items WHERE citekey = ? AND deleted = 0", (stem,))
-        if r:
-            return r[0], "citekey"
-        r = self.lib.q1("SELECT i.id FROM aliases a JOIN items i ON i.id = a.item_id WHERE a.alias = ? AND i.deleted = 0", (stem,))
-        if r:
-            return r[0], "alias"
-        rows = {x[0] for x in self.lib.q(
-            "SELECT id FROM items WHERE lower(citekey) = lower(?) AND deleted = 0 UNION "
-            "SELECT i.id FROM aliases a JOIN items i ON i.id = a.item_id WHERE lower(a.alias) = lower(?) AND i.deleted = 0",
-            (stem, stem))}
-        if len(rows) == 1:
-            return rows.pop(), "citekey or alias (ignoring case)"
-        return None, ("several references match ignoring case" if rows else "")
+        """The item a file named <citekey>.pdf belongs to: exact citekey or alias first, then ignoring case.
+        (Both columns compare without case in SQLite, so the exact test is made here.)"""
+        rows = self.lib.q(
+            "SELECT id, citekey, 'citekey' FROM items WHERE citekey = ? AND deleted = 0 UNION ALL "
+            "SELECT i.id, a.alias, 'alias' FROM aliases a JOIN items i ON i.id = a.item_id WHERE a.alias = ? AND i.deleted = 0",
+            (stem, stem))
+        exact = [r for r in rows if r[1] == stem]
+        if exact:
+            return exact[0][0], exact[0][2]
+        ids = {r[0] for r in rows}
+        if len(ids) == 1:
+            return ids.pop(), "citekey or alias (ignoring case)"
+        return None, ("several references match ignoring case" if ids else "")
 
     def attach_folder(self, folder: str | Path, *, mode: str = "copy", recursive: bool = False, force: bool = False,
                       dry_run: bool = False, actor: str = "user") -> dict:
