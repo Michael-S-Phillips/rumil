@@ -452,7 +452,7 @@ class Rumil:
     def import_bibfile(self, path: str, collection: str | None = None, verify: bool = True) -> dict:
         """Import a .bib/.ris/CSL-JSON file and (by default) check every new entry against the registries."""
         from .importers import import_file
-        rep = import_file(self.lib, path, collection=collection)
+        rep = import_file(self.lib, path, collection=collection, attach=self.attach_file)
         keys = [a["citekey"] for a in rep["added"]]
         if verify and keys:
             rep["verification"] = self.verify(keys)
@@ -466,7 +466,7 @@ class Rumil:
         from .latex import check_tex, import_missing_cited
         imported = None
         if import_missing:
-            imported = import_missing_cited(self.lib, tex_path, collection=collection)
+            imported = import_missing_cited(self.lib, tex_path, collection=collection, attach=self.attach_file)
             keys = [a["citekey"] for a in imported["added"]]
             if keys and len(keys) <= 40:
                 out = self.verify(keys, background_over=10**9)
@@ -479,7 +479,8 @@ class Rumil:
                         overwrite=overwrite)
         if imported is not None:
             rep["imported"] = {k: imported[k] for k in ("added", "already_in_library", "aliases_added", "key_conflicts",
-                                                         "still_missing", "verification") if k in imported}
+                                                         "still_missing", "verification", "attached", "missing_files",
+                                                         "refused") if k in imported}
         return rep
 
     # --------------------------------------------------------------- export
