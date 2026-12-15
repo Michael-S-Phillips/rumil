@@ -38,6 +38,7 @@ Use the journal's style: JGR Planets or GRL `agu`, Icarus `icarus`, PSS `pss`, E
 
 - **Reference list someone else wrote** (a co-author's draft, a reviewer's list): for each entry, `search_library`; if absent, `find_reference`. Report entries that don't match any registry record, have wrong years/volumes/pages, or are retracted. Don't add them to the library unless the user asks.
 - **Co-author .bib files, or a paper's own references.bib:** `import_bibliography_file` keeps their keys (works already in the library become aliases, so their .tex still compiles) and verifies the new entries; report the ones that come back differing, mismatched, or unverified.
+- **PDFs Michael downloads:** attach them with `attach_file` (or `attach_folder` for a folder of `<citekey>.pdf` files; try `dry_run=True` first) so `read_reference_fulltext` can check claims against the paper. If the right-paper check refuses a PDF, tell him what it reported; don't retry with `force=True` unless he confirms the file is right.
 - **Zotero:** `sync_zotero` pulls in anything the user saved to Zotero since the last sync.
 - **Housekeeping:** `duplicates` lists likely duplicates; merge only with the user's OK. `library_status` shows verification counts and background-job progress.
 
